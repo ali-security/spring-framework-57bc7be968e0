@@ -17,6 +17,7 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +37,7 @@ import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
 import org.springframework.web.testfixture.servlet.MockServletContext;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * @author Arjen Poutsma
@@ -187,6 +189,66 @@ public class PathResourceLookupFunctionTests {
 
 		assertThat(function.apply(serverRequest("/resources/%252E%252E%252Fsecret.txt"))).isEmpty();
 		assertThat(function.apply(serverRequest("/resources/%5C%5C..%5Csecret.txt"))).isEmpty();
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(serverRequest("/resources/response.txt"))).isPresent();
+
+		// Encoded "//../": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while the file system does not, escaping the location
+		assertThat(function.apply(serverRequest("/resources/%252F%252F..%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/%252F%252F%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/%2F%2F%2E%2E%2Fsecret.txt"))).isEmpty();
+
+		// Encoded and double encoded "../"
+		assertThat(function.apply(serverRequest("/resources/%2E%2E%2Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/%2E%2E%2F%2E%2E%2Fsecret.txt"))).isEmpty();
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path outsideFolder = Files.createDirectory(temporaryFolder.resolve("outside"));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		createSymbolicLink(locationFolder.resolve("link"), outsideFolder);
+
+		Resource location = new FileSystemResource(locationFolder.toString() + "/");
+
+		// "link/../": StringUtils#cleanPath cancels the ".." against "link", while the
+		// file system resolves it against the link target, escaping the location
+		assertThat(location.createRelative("link/../secret.txt").exists()).isTrue();
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(serverRequest("/resources/response.txt"))).isPresent();
+
+		// Encoded, double encoded and plain ".." behind a symbolic link
+		// (the request path is decoded once)
+		assertThat(function.apply(serverRequest("/resources/link/%2e%2e/secret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/link/%252E%252E/secret.txt"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/link/../secret.txt"))).isEmpty();
+	}
+
+	private static void createSymbolicLink(Path link, Path target) {
+		try {
+			Files.createSymbolicLink(link, target);
+		}
+		catch (IOException | UnsupportedOperationException ex) {
+			// e.g. MS Windows without the privilege to create symbolic links
+			assumeTrue(false, "Symbolic links not supported: " + ex);
+		}
 	}
 
 	private ServerRequest serverRequest(String requestUri) {

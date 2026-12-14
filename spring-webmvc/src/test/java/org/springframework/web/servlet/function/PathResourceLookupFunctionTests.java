@@ -241,6 +241,32 @@ public class PathResourceLookupFunctionTests {
 		assertThat(function.apply(serverRequest("/resources/link/../secret.txt"))).isEmpty();
 	}
 
+	@Test  // CVE-2026-41843
+	public void rejectsProtectedDirectoryRegardlessOfCase(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Path webInf = Files.createDirectory(locationFolder.resolve("web-inf"));
+		Files.write(webInf.resolve("web.xml"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path metaInf = Files.createDirectory(locationFolder.resolve("meta-inf"));
+		Files.write(metaInf.resolve("MANIFEST.MF"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(serverRequest("/resources/response.txt"))).isPresent();
+
+		// Lower/mixed case variants of the protected directories must be rejected
+		assertThat(function.apply(serverRequest("/resources/web-inf/web.xml"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/Web-Inf/web.xml"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/meta-inf/MANIFEST.MF"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/Meta-Inf/MANIFEST.MF"))).isEmpty();
+
+		// ... including encoded variants
+		assertThat(function.apply(serverRequest("/resources/%77eb-inf/web.xml"))).isEmpty();
+		assertThat(function.apply(serverRequest("/resources/%6Deta-inf/MANIFEST.MF"))).isEmpty();
+	}
+
 	private static void createSymbolicLink(Path link, Path target) {
 		try {
 			Files.createSymbolicLink(link, target);
